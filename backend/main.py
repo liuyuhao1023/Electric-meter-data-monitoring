@@ -277,13 +277,31 @@ def check_recharge(cid, raw_url):
             # Ignore increase if it's a refund (using transitioned from 1 to 0)
             if last_using == 1 and using == 0:
                 logger.info(f"{cid} refund detected, ignoring top-up alert.")
+                last_state.pop("pending_since", None)
             else:
                 diff = round(val - last_val, 2)
                 actual_amount = diff
                 pay_amount = parse_payment_amount(payment)
+                now_ts = time.time()
+
+                # If Tuoqiang payment record is not yet confirmed/finished (e.g. intermediate staged balance like 1.48元 before 10元 settles),
+                # hold briefly (up to 18s / ~3 poll cycles) without updating baseline balance so we announce the exact settled order once.
+                if pay_amount is None:
+                    pending_since = last_state.get("pending_since")
+                    if pending_since is None:
+                        last_state["pending_since"] = now_ts
+                        logger.info(f"{cid} intermediate balance jump detected ({last_val} -> {val}, diff={diff}), waiting for Tuoqiang payment confirmation...")
+                        return
+                    elif (now_ts - pending_since) < 18.0:
+                        logger.info(f"{cid} still waiting for Tuoqiang payment confirmation ({last_val} -> {val}, elapsed={round(now_ts - pending_since, 1)}s)...")
+                        return
+                    else:
+                        logger.info(f"{cid} payment confirmation timeout after {round(now_ts - pending_since, 1)}s, falling back to settled diff={diff}.")
+                        last_state.pop("pending_since", None)
+                else:
+                    last_state.pop("pending_since", None)
                 
                 # Check anti-duplicate / staged top-up suppression
-                now_ts = time.time()
                 last_ann = last_state.get("last_announced")
                 if last_ann:
                     ann_time = last_ann.get("time", 0)
@@ -330,6 +348,8 @@ def check_recharge(cid, raw_url):
                     "amount": display_amount
                 }
                 save_json(STATE_FILE, chargers_state)
+        else:
+            last_state.pop("pending_since", None)
                 
         chargers_recharge_state[cid]["balance"] = val
         chargers_recharge_state[cid]["using"] = using
